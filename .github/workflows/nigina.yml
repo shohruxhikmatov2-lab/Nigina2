@@ -1,1 +1,530 @@
+name: Nigina APK
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: Loyiha fayllari
+        run: |
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+          cat > build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' apply false }
+          EOF
+          mkdir -p app
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' }
+          android {
+              namespace 'uz.nigina'
+              compileSdk 34
+              defaultConfig { applicationId 'uz.nigina'; minSdk 26; targetSdk 34; versionCode 3; versionName '3.0'; ndk { abiFilters 'arm64-v8a', 'armeabi-v7a' } }
+          }
+          dependencies {
+              implementation 'net.java.dev.jna:jna:5.13.0@aar'
+              implementation 'com.alphacephei:vosk-android:0.3.47@aar'
+          }
+          EOF
+          cat > gradle.properties <<'EOF'
+          android.useAndroidX=true
+          EOF
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+            <uses-permission android:name="android.permission.READ_CONTACTS"/>
+            <uses-permission android:name="android.permission.CALL_PHONE"/>
+            <uses-permission android:name="android.permission.INTERNET"/>
+            <uses-permission android:name="com.android.alarm.permission.SET_ALARM"/>
+            <queries>
+              <intent><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent>
+              <intent><action android:name="android.speech.RecognitionService"/></intent>
+              <intent><action android:name="android.intent.action.TTS_SERVICE"/></intent>
+            </queries>
+            <application android:label="Nigina" android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+              <activity android:name=".MainActivity" android:exported="true">
+                <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
+              </activity>
+            </application>
+          </manifest>
+          EOF
+          mkdir -p app/src/main/java/uz/nigina
+          cat > app/src/main/java/uz/nigina/MainActivity.java <<'EOF'
+          package uz.nigina;
 
+          import android.Manifest;
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.content.pm.PackageManager;
+          import android.content.pm.ResolveInfo;
+          import android.database.Cursor;
+          import android.hardware.camera2.CameraCharacteristics;
+          import android.hardware.camera2.CameraManager;
+          import android.net.Uri;
+          import android.os.*;
+          import android.provider.AlarmClock;
+          import android.provider.ContactsContract.CommonDataKinds.Phone;
+          import android.speech.tts.*;
+          import android.view.Gravity;
+          import android.widget.*;
+          import java.io.*;
+          import java.text.SimpleDateFormat;
+          import org.json.JSONArray;
+          import org.json.JSONObject;
+          import android.media.MediaPlayer;
+          import android.util.Base64;
+          import android.text.InputType;
+          import java.net.HttpURLConnection;
+          import java.net.URL;
+          import java.nio.charset.StandardCharsets;
+          import org.vosk.Model;
+          import org.vosk.Recognizer;
+          import org.vosk.android.RecognitionListener;
+          import org.vosk.android.SpeechService;
+          import java.util.*;
+          import java.util.regex.*;
+
+          public class MainActivity extends Activity implements RecognitionListener {
+              private Model model;
+              private SpeechService mic;
+              private TextToSpeech tts;
+              private TextView text;
+              private final Handler handler = new Handler(Looper.getMainLooper());
+              private boolean active = false;
+              private long awakeUntil = 0;
+              private boolean busy = false;
+              private String heardText = "";
+              private MediaPlayer player;
+              private final JSONArray history = new JSONArray();
+              private boolean visible = false;
+              private final Runnable listen = this::startListening;
+
+              @Override protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  LinearLayout box = new LinearLayout(this);
+                  box.setOrientation(LinearLayout.VERTICAL);
+                  box.setGravity(Gravity.CENTER);
+                  box.setPadding(48, 48, 48, 48);
+                  text = new TextView(this);
+                  text.setTextSize(22);
+                  text.setGravity(Gravity.CENTER);
+                  text.setText("Nigina\n\nTugmani bosing va \"Nigina\" deng");
+                  Button button = new Button(this);
+                  button.setText("Yoqish / To'xtatish");
+                  button.setOnClickListener(v -> {
+                      if (model == null) { text.setText("Model hali yuklanmoqda"); return; }
+                      active = !active;
+                      if (active) say("Men tinglayapman"); else stopAll();
+                  });
+                  box.addView(text);
+                  box.addView(button);
+                  EditText keyField = new EditText(this);
+                  keyField.setHint("Gemini API kaliti");
+                  keyField.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+                  Button save = new Button(this);
+                  save.setText("Kalitni saqlash");
+                  save.setOnClickListener(v -> {
+                      String k = keyField.getText().toString().trim();
+                      if (k.isEmpty()) return;
+                      getPreferences(MODE_PRIVATE).edit().putString("key", k).apply();
+                      keyField.setText("");
+                      text.setText("Kalit saqlandi");
+                  });
+                  box.addView(keyField);
+                  box.addView(save);
+                  setContentView(box);
+
+                  tts = new TextToSpeech(this, status -> {
+                      if (status != TextToSpeech.SUCCESS) return;
+                      for (String tag : new String[]{"uz-UZ", "tr-TR", "ru-RU"}) {
+                          if (tts.setLanguage(Locale.forLanguageTag(tag)) >= 0) break;
+                      }
+                      tts.setPitch(1.2f);
+                      tts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
+                          @Override public void onStart(String id) {}
+                          @Override public void onDone(String id) { handler.post(MainActivity.this::done); }
+                          @Override public void onError(String id) { handler.post(MainActivity.this::done); }
+                      });
+                  });
+
+                  new Thread(() -> {
+                      try {
+                          File dir = new File(getFilesDir(), "model");
+                          File ready = new File(getFilesDir(), "model.ok");
+                          if (!ready.exists()) { copy("model", dir); ready.createNewFile(); }
+                          Model m = new Model(dir.getAbsolutePath());
+                          handler.post(() -> { model = m; text.setText("Tayyor. Tugmani bosing va \"Nigina\" deng"); });
+                      } catch (Exception e) {
+                          handler.post(() -> text.setText("Model yuklanmadi: " + e.getMessage()));
+                      }
+                  }).start();
+                  requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO,
+                          Manifest.permission.READ_CONTACTS, Manifest.permission.CALL_PHONE}, 1);
+              }
+
+              private void copy(String path, File out) throws IOException {
+                  String[] list = getAssets().list(path);
+                  if (list != null && list.length > 0) {
+                      out.mkdirs();
+                      for (String n : list) copy(path + "/" + n, new File(out, n));
+                  } else {
+                      try (InputStream in = getAssets().open(path); OutputStream os = new FileOutputStream(out)) {
+                          byte[] buf = new byte[65536];
+                          for (int n; (n = in.read(buf)) > 0; ) os.write(buf, 0, n);
+                      }
+                  }
+              }
+
+              private void startListening() {
+                  if (!active || !visible || busy || model == null) return;
+                  if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                      text.setText("Mikrofonga ruxsat bering va tugmani qayta bosing");
+                      active = false;
+                      return;
+                  }
+                  try {
+                      if (mic == null) {
+                          mic = new SpeechService(new Recognizer(model, 16000f), 16000f);
+                          mic.startListening(this);
+                      }
+                      mic.setPause(false);
+                  } catch (IOException e) {
+                      text.setText("Mikrofon xatosi: " + e.getMessage());
+                  }
+              }
+
+              private void stopMic() {
+                  if (mic == null) return;
+                  mic.stop();
+                  mic.shutdown();
+                  mic = null;
+              }
+
+              private void again(long delay) {
+                  handler.removeCallbacks(listen);
+                  handler.postDelayed(listen, delay);
+              }
+
+              private void stopAll() {
+                  handler.removeCallbacks(listen);
+                  stopMic();
+                  text.setText("To'xtatildi");
+              }
+
+              private String key() {
+                  return getPreferences(MODE_PRIVATE).getString("key", "");
+              }
+
+              private void show(String answer) {
+                  text.setText((heardText.isEmpty() ? "" : heardText + "\n\n") + answer);
+              }
+
+              private void pauseMic() {
+                  busy = true;
+                  handler.removeCallbacks(listen);
+                  if (mic != null) mic.setPause(true);
+              }
+
+              private void done() {
+                  busy = false;
+                  again(400);
+              }
+
+              private void say(String s) {
+                  show(s);
+                  pauseMic();
+                  String key = key();
+                  if (key.isEmpty()) { systemSay(s); return; }
+                  new Thread(() -> {
+                      try {
+                          File wav = new File(getCacheDir(), "v" + s.hashCode() + ".wav");
+                          if (!wav.exists()) speech(s, key, wav);
+                          handler.post(() -> play(wav, s));
+                      } catch (Exception e) {
+                          handler.post(() -> { show(s + "\n\nOvoz xatosi: " + e.getMessage()); systemSay(s); });
+                      }
+                  }).start();
+              }
+
+              private void systemSay(String s) {
+                  if (tts.speak(s, TextToSpeech.QUEUE_FLUSH, null, "n") != TextToSpeech.SUCCESS) done();
+                  else handler.postDelayed(() -> { if (busy && !tts.isSpeaking()) done(); }, 6000);
+              }
+
+              private void play(File wav, String s) {
+                  try {
+                      if (player != null) player.release();
+                      player = new MediaPlayer();
+                      player.setDataSource(wav.getAbsolutePath());
+                      player.setOnCompletionListener(p -> done());
+                      player.setOnErrorListener((p, x, y) -> { done(); return true; });
+                      player.prepare();
+                      player.start();
+                  } catch (Exception e) {
+                      wav.delete();
+                      systemSay(s);
+                  }
+              }
+
+              private JSONObject post(String path, String key, JSONObject body) throws Exception {
+                  HttpURLConnection h = (HttpURLConnection) new URL("https://generativelanguage.googleapis.com/v1beta/" + path).openConnection();
+                  h.setConnectTimeout(15000);
+                  h.setReadTimeout(40000);
+                  h.setDoOutput(true);
+                  h.setRequestProperty("Content-Type", "application/json");
+                  h.setRequestProperty("x-goog-api-key", key);
+                  try (OutputStream o = h.getOutputStream()) {
+                      o.write(body.toString().getBytes(StandardCharsets.UTF_8));
+                  }
+                  int code = h.getResponseCode();
+                  if (code != 200) throw new IOException("server " + code);
+                  ByteArrayOutputStream out = new ByteArrayOutputStream();
+                  try (InputStream in = h.getInputStream()) {
+                      byte[] buf = new byte[65536];
+                      for (int n; (n = in.read(buf)) > 0; ) out.write(buf, 0, n);
+                  }
+                  return new JSONObject(out.toString("UTF-8"));
+              }
+
+              private static JSONObject obj(String k, Object v) throws Exception {
+                  return new JSONObject().put(k, v);
+              }
+
+              private static JSONArray arr(Object v) {
+                  return new JSONArray().put(v);
+              }
+
+              private void speech(String s, String key, File file) throws Exception {
+                  JSONObject content = obj("type", "text").put("text", s);
+                  JSONObject body = obj("model", "gemini-3.8-flash-lite-tts")
+                          .put("input", arr(obj("type", "user_input").put("content", arr(content))))
+                          .put("response_format", obj("type", "audio"))
+                          .put("generation_config", obj("speech_config", arr(obj("voice", "Kore"))));
+                  JSONArray steps = post("interactions", key, body).getJSONArray("steps");
+                  for (int i = 0; i < steps.length(); i++) {
+                      JSONArray parts = steps.getJSONObject(i).optJSONArray("content");
+                      if (parts == null) continue;
+                      for (int j = 0; j < parts.length(); j++) {
+                          JSONObject p = parts.getJSONObject(j);
+                          if ("audio".equals(p.optString("type"))) {
+                              try (OutputStream o = new FileOutputStream(file)) {
+                                  o.write(Base64.decode(p.getString("data"), Base64.DEFAULT));
+                              }
+                              return;
+                          }
+                      }
+                  }
+                  throw new IOException("audio kelmadi");
+              }
+
+              private void ask(String question) {
+                  String key = key();
+                  if (key.isEmpty()) { say("Savollarga javob berishim uchun API kalitni kiriting"); return; }
+                  pauseMic();
+                  show("O'ylayapman...");
+                  new Thread(() -> {
+                      try {
+                          JSONObject user = obj("role", "user").put("parts", arr(obj("text", question)));
+                          JSONArray contents = new JSONArray();
+                          synchronized (history) {
+                              for (int i = 0; i < history.length(); i++) contents.put(history.get(i));
+                          }
+                          contents.put(user);
+                          String rules = "Sening isming Nigina. Sen ayol ovozli yordamchisan. Faqat o'zbek tilida, lotin yozuvida, "
+                                  + "qisqa (1-3 gap) va oddiy matnda javob ber. Savol ovozdan yozib olingan, xato so'zlar bo'lishi mumkin; "
+                                  + "tushunmasang, qayta so'ra. Telefonda hech qanday amal bajardim dema.";
+                          JSONObject body = obj("system_instruction", obj("parts", arr(obj("text", rules)))).put("contents", contents);
+                          JSONArray parts = post("models/gemini-3.5-flash-lite:generateContent", key, body)
+                                  .getJSONArray("candidates").getJSONObject(0).getJSONObject("content").getJSONArray("parts");
+                          StringBuilder answer = new StringBuilder();
+                          for (int i = 0; i < parts.length(); i++) answer.append(parts.getJSONObject(i).optString("text"));
+                          String a = answer.toString().replace("*", "").trim();
+                          synchronized (history) {
+                              history.put(user);
+                              history.put(obj("role", "model").put("parts", arr(obj("text", a))));
+                              while (history.length() > 8) history.remove(0);
+                          }
+                          handler.post(() -> say(a));
+                      } catch (Exception e) {
+                          handler.post(() -> { show("Xato: " + e.getMessage()); done(); });
+                      }
+                  }).start();
+              }
+
+              private static String clean(String s) {
+                  return s.toLowerCase(Locale.ROOT).replaceAll("['`\u2018\u2019\u02bb\u02bc]", "").trim();
+              }
+
+              private void handle(String heard) {
+                  String c = clean(heard);
+                  heardText = heard;
+                  text.setText(heard);
+                  if (c.contains("nigina")) {
+                      c = c.replace("nigina", "").trim();
+                      if (c.isEmpty()) {
+                          awakeUntil = System.currentTimeMillis() + 10000;
+                          say("Labbay");
+                          return;
+                      }
+                  } else if (System.currentTimeMillis() > awakeUntil) {
+                      return;
+                  }
+                  awakeUntil = 0;
+                  try {
+                      run(c);
+                  } catch (Exception e) {
+                      say("Bajara olmadim");
+                  }
+              }
+
+              private void run(String c) throws Exception {
+                  if ((c.contains("fonar") || c.contains("chiroq")) && (c.contains("yoq") || c.contains("ochir"))) {
+                      boolean on = !c.contains("ochir");
+                      CameraManager cm = (CameraManager) getSystemService(CAMERA_SERVICE);
+                      for (String id : cm.getCameraIdList()) {
+                          if (Boolean.TRUE.equals(cm.getCameraCharacteristics(id).get(CameraCharacteristics.FLASH_INFO_AVAILABLE))) {
+                              cm.setTorchMode(id, on);
+                              say(on ? "Chiroq yoqildi" : "Chiroq o'chirildi");
+                              return;
+                          }
+                      }
+                      say("Chiroq topilmadi");
+                  } else if (c.contains("qongiroq") || c.contains("telefon qil")) {
+                      call(c.replaceAll("(ga|ka|qa)? (qongiroq|telefon).*", "").trim());
+                  } else if (c.contains("budilnik")) {
+                      Matcher m = Pattern.compile("(\\d{1,2})(?:[: .](\\d{1,2}))?").matcher(digits(c));
+                      if (!m.find()) { say("Soatni ayting. Masalan, budilnik 7 30"); return; }
+                      int h = Integer.parseInt(m.group(1));
+                      int min = m.group(2) == null ? 0 : Integer.parseInt(m.group(2));
+                      if (h > 23 || min > 59) { say("Vaqt noto'g'ri"); return; }
+                      startActivity(new Intent(AlarmClock.ACTION_SET_ALARM)
+                              .putExtra(AlarmClock.EXTRA_HOUR, h)
+                              .putExtra(AlarmClock.EXTRA_MINUTES, min)
+                              .putExtra(AlarmClock.EXTRA_SKIP_UI, true));
+                      say(String.format(Locale.ROOT, "Budilnik %d:%02d ga qo'yildi", h, min));
+                  } else if (c.contains("soat necha") || c.contains("soat nechi") || c.equals("soat")) {
+                      say("Hozir soat " + new SimpleDateFormat("HH:mm", Locale.ROOT).format(new Date()));
+                  } else if (c.endsWith(" och")) {
+                      open(c.substring(0, c.length() - 4).replaceAll("ni$", "").trim());
+                  } else {
+                      ask(heardText.replaceAll("(?i)nigina", "").trim());
+                  }
+              }
+
+              private void call(String name) {
+                  if (name.length() < 2) { say("Kimga qo'ng'iroq qilay?"); return; }
+                  if (checkSelfPermission(Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED
+                          || checkSelfPermission(Manifest.permission.CALL_PHONE) != PackageManager.PERMISSION_GRANTED) {
+                      say("Kontakt va qo'ng'iroqqa ruxsat bering");
+                      return;
+                  }
+                  Map<String, String> found = new LinkedHashMap<>();
+                  Map<String, String> exact = new LinkedHashMap<>();
+                  try (Cursor cur = getContentResolver().query(Phone.CONTENT_URI,
+                          new String[]{Phone.DISPLAY_NAME, Phone.NUMBER}, null, null, null)) {
+                      while (cur != null && cur.moveToNext()) {
+                          String n = cur.getString(0), num = cur.getString(1);
+                          if (n == null || num == null) continue;
+                          if (clean(n).equals(name)) exact.put(n, num);
+                          if (clean(n).contains(name)) found.put(n, num);
+                      }
+                  }
+                  if (!exact.isEmpty()) found = exact;
+                  if (found.isEmpty()) { say(name + " kontaktlarda topilmadi"); return; }
+                  if (found.size() > 1) { say("Bir nechta kontakt bor. To'liq ismini ayting"); return; }
+                  Map.Entry<String, String> e = found.entrySet().iterator().next();
+                  say(e.getKey() + "ga qo'ng'iroq qilyapman");
+                  startActivity(new Intent(Intent.ACTION_CALL, Uri.parse("tel:" + Uri.encode(e.getValue()))));
+              }
+
+              private void open(String name) {
+                  if (name.length() < 2) { say("Qaysi ilovani ochay?"); return; }
+                  Intent main = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
+                  for (ResolveInfo r : getPackageManager().queryIntentActivities(main, 0)) {
+                      if (clean(r.loadLabel(getPackageManager()).toString()).contains(name)) {
+                          Intent i = getPackageManager().getLaunchIntentForPackage(r.activityInfo.packageName);
+                          if (i != null) { say("Ochyapman"); startActivity(i); return; }
+                      }
+                  }
+                  say(name + " ilovasi topilmadi");
+              }
+
+              private static String digits(String c) {
+                  List<String> words = Arrays.asList("nol", "bir", "ikki", "uch", "tort", "besh", "olti", "yetti", "sakkiz", "toqqiz");
+                  List<String> tens = Arrays.asList("on", "yigirma", "ottiz", "qirq", "ellik");
+                  StringBuilder out = new StringBuilder();
+                  int sum = -1;
+                  boolean ten = false;
+                  for (String w : c.split(" ")) {
+                      int t = tens.indexOf(w), u = words.indexOf(w);
+                      if (t >= 0) {
+                          if (sum >= 0) out.append(sum).append(' ');
+                          sum = (t + 1) * 10; ten = true;
+                      } else if (u >= 0) {
+                          if (ten) { out.append(sum + u).append(' '); sum = -1; ten = false; }
+                          else { if (sum >= 0) out.append(sum).append(' '); sum = u; }
+                      } else {
+                          if (sum >= 0) { out.append(sum).append(' '); sum = -1; ten = false; }
+                          out.append(w).append(' ');
+                      }
+                  }
+                  if (sum >= 0) out.append(sum);
+                  return out.toString();
+              }
+
+              @Override public void onResult(String json) {
+                  if (!active || mic == null) return;
+                  try {
+                      String heard = new JSONObject(json).optString("text");
+                      if (!heard.isEmpty()) handle(heard);
+                  } catch (Exception e) {
+                      text.setText("Tanish xatosi");
+                  }
+              }
+              @Override public void onPartialResult(String json) {}
+              @Override public void onFinalResult(String json) {}
+              @Override public void onError(Exception e) { text.setText("Mikrofon xatosi: " + e.getMessage()); }
+              @Override public void onTimeout() {}
+
+              @Override protected void onPause() {
+                  super.onPause();
+                  visible = false;
+                  busy = false;
+                  handler.removeCallbacks(listen);
+                  stopMic();
+              }
+              @Override protected void onResume() {
+                  super.onResume();
+                  visible = true;
+                  if (active) again(1500);
+              }
+              @Override protected void onDestroy() {
+                  stopMic();
+                  if (player != null) player.release();
+                  if (tts != null) tts.shutdown();
+                  super.onDestroy();
+              }
+          }
+          EOF
+
+      - name: Ozbekcha ovoz modeli
+        run: |
+          curl -fL --retry 3 -o m.zip https://alphacephei.com/vosk/models/vosk-model-small-uz-0.22.zip
+          unzip -q m.zip
+          mkdir -p app/src/main/assets
+          mv vosk-model-small-uz-0.22 app/src/main/assets/model
+      - name: APK yigish
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Nigina-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
